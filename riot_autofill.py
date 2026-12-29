@@ -1,13 +1,14 @@
 r"""Riot Autofill - one-click sign-in for all your Riot accounts (Windows).
 
-Double-click an account: it opens Riot Client (restarting it if it's already
-signed in) and types that account's username and password for you.
+Double-click an account and pick League of Legends, Teamfight Tactics or
+VALORANT. It opens Riot Client (restarting it if a different account is signed
+in), types that account's username and password, and starts the game.
 
 Passwords are stored in Windows Credential Manager, never in a plain file.
 The account list lives in %APPDATA%\RiotAutofill\accounts.json.
 
 Setup:  pip install comtypes keyring psutil
-Run:    pythonw riot_autofill.py      (or rename it to .pyw and double-click)
+Run:    pythonw riot_autofill.py
 Exe:    pip install pyinstaller
         pyinstaller --onefile --noconsole --name RiotAutofill riot_autofill.py
 
@@ -15,17 +16,22 @@ If nothing gets typed: Riot Client is probably running as admin, so run this
 as admin too (Windows blocks keystrokes from normal apps to admin apps).
 """
 
+import base64
 import ctypes
+import http.client
 import json
 import os
 import queue
 import re
+import ssl
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+import urllib.error
+import urllib.request
 from ctypes import wintypes
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -42,16 +48,32 @@ TITLE = "Riot Autofill"
 SERVICE = "RiotAutofill"  # Credential Manager entries end in "RiotAutofill"
 DATA_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "RiotAutofill"
 CONFIG = DATA_DIR / "accounts.json"
-RIOT_SETTINGS = (Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-                 / "Riot Games" / "Riot Client" / "Data" / "RiotGamesPrivateSettings.yaml")
+RIOT_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Riot Games" / "Riot Client"
+RIOT_SETTINGS = RIOT_DIR / "Data" / "RiotGamesPrivateSettings.yaml"
+RIOT_LOCKFILE = RIOT_DIR / "Config" / "lockfile"  # name:pid:port:password:protocol of the local API
 NO_CLIENT = "Couldn't find RiotClientServices.exe. Set it under Settings > Riot Client location."
 CANCELLED = "Cancelled."
 
+LEAGUE, TFT, VALORANT = "league_of_legends", "teamfighttactics", "valorant"  # Riot Client product ids
+GAME_NAMES = {LEAGUE: "League of Legends", TFT: "Teamfight Tactics", VALORANT: "VALORANT"}
+GAME_PROCS = {LEAGUE: {"leagueclient.exe", "leagueclientux.exe", "league of legends.exe"},
+              TFT: {"tftclient.exe"},  # TFT's own client since November 2026
+              VALORANT: {"valorant.exe", "valorant-win64-shipping.exe"}}
+
 CLIENT_UI = {"riot client.exe", "riotclientux.exe"}  # the processes that show the sign-in window
 CLIENT = CLIENT_UI | {"riotclientservices.exe"}
-GAMES = {"leagueclient.exe", "leagueclientux.exe", "leagueclientuxrender.exe",
-         "league of legends.exe", "valorant.exe", "valorant-win64-shipping.exe"}
+GAMES = set().union(*GAME_PROCS.values()) | {"leagueclientuxrender.exe"}
 EVERYTHING = CLIENT | GAMES | {"riotclientuxrender.exe", "riotclientcrashhandler.exe"}
+
+# Colors and fonts
+FONT = "Segoe UI"
+BG, PANEL, FIELD, BORDER = "#0f1419", "#171d24", "#1e252e", "#2a333e"
+HOVER, SELECT = "#1f2731", "#2b3644"
+TEXT, MUTED, WHITE = "#e9edf2", "#8a95a3", "#ffffff"
+RED, RED_HOVER, RED_DOWN = "#ff4655", "#ff5f6c", "#e03a48"
+GOLD, GOLD_HOVER, GOLD_DOWN, NAVY = "#c8aa6e", "#d6bb84", "#b39459", "#0a1428"
+VIOLET, VIOLET_HOVER, VIOLET_DOWN = "#7c5cff", "#8e73ff", "#6a49ea"
+BTN, BTN_HOVER, BTN_DOWN = "#232b35", "#2c3642", "#1b222b"
 
 
 class Fail(Exception):
@@ -82,6 +104,11 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
 
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD)]
+
+
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
@@ -93,6 +120,14 @@ for _name in ("IsWindowVisible", "IsIconic", "GetWindowTextLengthW", "BringWindo
     getattr(user32, _name).argtypes = [wintypes.HWND]
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetParent.restype = wintypes.HWND
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+user32.MonitorFromPoint.restype = wintypes.HANDLE
+user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, wintypes.UINT]
 
 INPUT_KEYBOARD, KEYUP, UNICODE = 1, 0x0002, 0x0004
 VK_TAB, VK_RETURN, VK_CONTROL, VK_A = 0x09, 0x0D, 0x11, 0x41
@@ -144,8 +179,11 @@ def find_riot_client():
     return None
 
 
-def launch(client):
-    subprocess.Popen([client], cwd=os.path.dirname(client), close_fds=True,
+def launch(client, game=None):
+    """Start Riot Client, or bring it up if it's already running. With a game,
+    it opens on that game's page."""
+    args = [client] + ([f"--launch-product={game}", "--launch-patchline=live"] if game else [])
+    subprocess.Popen(args, cwd=os.path.dirname(client), close_fds=True,
                      creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
 
 
@@ -181,6 +219,92 @@ def forget_kept_signin():
                 f.write(f"{text[:m.start()]}riot-login:{nl}    persist: null{nl}{text[m.end():]}")
     except OSError:
         pass
+
+
+# ------------------------------------------------- Riot Client's local API
+
+# Riot Client serves this API on 127.0.0.1 only. Nothing secret goes over it (the
+# password comes from the client's own lockfile and only works for that session),
+# so its self-signed certificate isn't checked. No proxy: it's this PC.
+_LOCAL_TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+_LOCAL_TLS.check_hostname = False
+_LOCAL_TLS.verify_mode = ssl.CERT_NONE
+try:
+    _LOCAL_TLS.set_ciphers("DEFAULT:@SECLEVEL=1")  # don't refuse the client's certificate over key size
+except ssl.SSLError:
+    pass
+_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=_LOCAL_TLS))
+
+
+def riot_api(method, path):
+    """(status, body) from Riot Client's local API, or None if it isn't answering."""
+    try:
+        _, _, port, password, scheme = RIOT_LOCKFILE.read_text(encoding="utf-8").strip().split(":")[:5]
+    except (OSError, ValueError):
+        return None
+    req = urllib.request.Request(f"{scheme}://127.0.0.1:{port}{path}", method=method)
+    req.add_header("Authorization", "Basic " + base64.b64encode(f"riot:{password}".encode()).decode())
+    req.add_header("Accept", "application/json")
+    try:
+        with _LOCAL.open(req, timeout=4) as res:
+            return res.status, res.read()
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+
+
+def _decode_userinfo(raw):
+    """Riot sends userinfo as JSON, a JSON string, or a JWT; return the dict inside."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = raw.decode("utf-8", "ignore").strip()
+    try:
+        if isinstance(data, str):
+            parts = data.split(".")
+            if len(parts) == 3 and not data.startswith("{"):
+                data = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+            else:
+                data = json.loads(data)
+        if isinstance(data, dict) and isinstance(data.get("userInfo"), str):
+            data = json.loads(data["userInfo"])
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def signed_in_user():
+    res = riot_api("GET", "/riot-client-auth/v1/userinfo")
+    info = _decode_userinfo(res[1]) if res and res[0] == 200 else None
+    if not info:
+        return None
+    acct = info.get("acct") if isinstance(info.get("acct"), dict) else {}
+    name = info.get("username") or info.get("preferred_username") or acct.get("username")
+    return str(name) if name else None
+
+
+def riot_session():
+    """("signed-in", username or None), ("signed-out", None) or ("unknown", None)."""
+    res = riot_api("GET", "/rso-auth/v1/authorization")
+    if res is None:
+        return "unknown", None
+    if res[0] == 200:
+        return "signed-in", signed_in_user()
+    return ("signed-out" if res[0] == 404 else "unknown"), None
+
+
+def game_running(game):
+    """True if the game's process is up, or Riot Client lists a session for it."""
+    if procs(GAME_PROCS[game]):
+        return True
+    res = riot_api("GET", "/product-session/v1/external-sessions")
+    try:
+        sessions = json.loads(res[1]) if res and res[0] == 200 else {}
+    except ValueError:
+        return False
+    return isinstance(sessions, dict) and any(
+        isinstance(s, dict) and s.get("productId") == game for s in sessions.values())
 
 
 # ----------------------------------------------------- reading the sign-in form
@@ -329,20 +453,94 @@ def fill(hwnd, user_box, _pass_box, username, password, cancel):
 
 # ---------------------------------------------------------------- the job
 
-def sign_in_job(acct, password, client, restart, cancel, say):
+def wait_for_signin(cancel, timeout=180):
+    """After the login is sent: "signed-in", "stuck" (the sign-in form stayed up:
+    wrong password or a captcha), "unknown" (the local API never answered) or
+    "timeout". Waiting covers verification codes, which the user types."""
+    start = time.monotonic()
+    form_since = None
+    answered = False
+    while time.monotonic() - start < timeout:
+        if cancel.is_set():
+            raise Fail(CANCELLED)
+        state, _ = riot_session()
+        if state == "signed-in":
+            return "signed-in"
+        answered = answered or state == "signed-out"
+        now = time.monotonic()
+        if any(login_fields(h) for h in client_windows()):
+            form_since = form_since or now
+            if now - form_since >= 30:
+                return "stuck"
+        else:
+            form_since = None
+        if not answered and now - start >= 20:
+            return "unknown"
+        time.sleep(1)
+    return "timeout"
+
+
+def start_game(game, cancel, say):
+    """Ask Riot Client to start the game (what its Play button does) until it's up."""
+    name = GAME_NAMES[game]
+    if game_running(game):
+        return "done", f"{name} is already open."
+    say(f"Starting {name}...")
+    start, tries, last = time.monotonic(), 0, None
+    while time.monotonic() - start < 90:
+        if cancel.is_set():
+            raise Fail(CANCELLED)
+        if game_running(game):
+            return "done", f"{name} is starting."
+        now = time.monotonic()
+        if tries < 3 and (last is None or now - last >= 12):
+            riot_api("POST", f"/product-launcher/v1/products/{game}/patchlines/live")
+            tries, last = tries + 1, now
+        time.sleep(1)
+    return "done", f"Signed in, but {name} didn't start on its own (it may be updating). Press Play in Riot Client."
+
+
+def after_login(acct, game, client, cancel, say):
+    label = acct["label"] or acct["username"]
+    if not game:
+        return "done", f"Sent login for {label}."
+    name = GAME_NAMES[game]
+    say("Signing in... if Riot asks for a code, type it in Riot Client.")
+    result = wait_for_signin(cancel)
+    if result == "signed-in":
+        return start_game(game, cancel, say)
+    if result == "stuck":
+        raise Fail(f"Still on the sign-in screen. Check the password (or finish the captcha), "
+                   f"then press Play for {name}.")
+    if result == "unknown" and client:
+        launch(client, game)  # at least land on the game's page
+    return "done", f"Sent login for {label}. Press Play in Riot Client to start {name}."
+
+
+def sign_in_job(acct, password, client, restart, game, cancel, say):
     """Runs on the worker thread. Returns ("done", msg) or ("ask_restart", info)."""
     uia()  # fail early if UI Automation is missing
+    label = acct["label"] or acct["username"]
     if not restart and procs(CLIENT):
+        state, user = riot_session()
+        if state == "signed-in":
+            if user and user.lower() == acct["username"].lower():  # already this account
+                if game:
+                    return start_game(game, cancel, say)
+                if client:
+                    launch(client)
+                return "done", f"Already signed in as {label}."
+            return "ask_restart", (acct, game, user, bool(procs(GAMES)))
         say("Riot Client is open, looking for the sign-in screen...")
         if client_windows():
             form = find_form(4, cancel, settle=0.5)
         elif client:
-            launch(client)  # brings up a client that's hidden in the tray
+            launch(client, game)  # brings up a client that's hidden in the tray
             form = find_form(12, cancel, settle=1)
         else:
             form = None
         if not form:
-            return "ask_restart", (acct, bool(procs(GAMES)))
+            return "ask_restart", (acct, game, None, bool(procs(GAMES)))
     else:
         if not client:
             raise Fail(NO_CLIENT)
@@ -351,14 +549,14 @@ def sign_in_job(acct, password, client, restart, cancel, say):
             close_riot()
         forget_kept_signin()
         say("Starting Riot Client...")
-        launch(client)
+        launch(client, game)
         say("Waiting for the sign-in screen...")
         form = find_form(180, cancel, settle=2)
         if not form:
             raise Fail("The sign-in screen never showed up. If Riot Client was updating, try again.")
     say("Typing your login, hands off the keyboard for a sec...")
     fill(*form, acct["username"], password, cancel)
-    return "done", f"Sent login for {acct['label'] or acct['username']}."
+    return after_login(acct, game, client, cancel, say)
 
 
 # ---------------------------------------------------------------- storage
@@ -397,6 +595,107 @@ def delete_password(username):
         pass
 
 
+# ---------------------------------------------------------------- look and feel
+
+def apply_theme(root):
+    """Dark ttk theme built on 'clam', so no extra packages are needed."""
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
+        try:
+            tkfont.nametofont(name).configure(family=FONT, size=10)
+        except tk.TclError:
+            pass
+    root.configure(background=BG)
+    root.option_add("*Menu.background", PANEL)
+    root.option_add("*Menu.foreground", TEXT)
+    root.option_add("*Menu.activeBackground", SELECT)
+    root.option_add("*Menu.activeForeground", WHITE)
+
+    style.configure(".", background=BG, foreground=TEXT, bordercolor=BORDER, lightcolor=BG, darkcolor=BG,
+                    troughcolor=PANEL, focuscolor=BG, selectbackground=SELECT, selectforeground=WHITE,
+                    insertcolor=TEXT, font=(FONT, 10))
+    style.configure("TFrame", background=BG)
+    style.configure("Panel.TFrame", background=PANEL)
+    style.configure("TLabel", background=BG, foreground=TEXT)
+    style.configure("Muted.TLabel", foreground=MUTED, font=(FONT, 9))
+    style.configure("Title.TLabel", font=(FONT, 17, "bold"))
+    style.configure("DialogTitle.TLabel", font=(FONT, 13, "bold"))
+    style.configure("Empty.TLabel", background=PANEL, foreground=MUTED, justify="center")
+
+    def button(name, bg, hover, down, fg, **extra):
+        style.configure(name, background=bg, foreground=fg, bordercolor=bg, lightcolor=bg, darkcolor=bg,
+                        relief="flat", padding=(14, 7), **extra)
+        style.map(name, background=[("pressed", down), ("active", hover)],
+                  lightcolor=[("pressed", down), ("active", hover)],
+                  darkcolor=[("pressed", down), ("active", hover)],
+                  bordercolor=[("focus", TEXT), ("pressed", down), ("active", hover)])
+
+    button("TButton", BTN, BTN_HOVER, BTN_DOWN, TEXT)
+    style.configure("TButton", width=-7, padding=(12, 7))  # same minimum width for Add / Edit / Remove
+    button("Accent.TButton", RED, RED_HOVER, RED_DOWN, WHITE, font=(FONT, 10, "bold"))
+    for name, colors in (("League", (GOLD, GOLD_HOVER, GOLD_DOWN, NAVY)),
+                         ("Tft", (VIOLET, VIOLET_HOVER, VIOLET_DOWN, WHITE)),
+                         ("Valorant", (RED, RED_HOVER, RED_DOWN, WHITE))):
+        button(f"{name}.TButton", *colors, font=(FONT, 11, "bold"))
+        style.configure(f"{name}.TButton", padding=(8, 18), justify="center", width=11)
+    style.configure("Link.TButton", background=BG, foreground=MUTED, bordercolor=BG, lightcolor=BG,
+                    darkcolor=BG, relief="flat", padding=(6, 4), width=0)
+    style.map("Link.TButton", foreground=[("active", TEXT)], background=[("active", BG)],
+              bordercolor=[("focus", BORDER)], lightcolor=[("active", BG)], darkcolor=[("active", BG)])
+
+    line = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+    style.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=TEXT, bordercolor=PANEL,
+                    lightcolor=PANEL, darkcolor=PANEL, borderwidth=0, rowheight=int(line * 2.1))
+    style.map("Treeview", background=[("selected", SELECT)], foreground=[("selected", WHITE)])
+    style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])  # no border
+    style.configure("Treeview.Heading", background=PANEL, foreground=MUTED, bordercolor=PANEL,
+                    lightcolor=PANEL, darkcolor=PANEL, relief="flat", font=(FONT, 9, "bold"), padding=(0, 6))
+    style.map("Treeview.Heading", background=[("active", PANEL)], foreground=[("active", TEXT)])
+    style.configure("Vertical.TScrollbar", background=BTN, troughcolor=PANEL, bordercolor=PANEL,
+                    lightcolor=BTN, darkcolor=BTN, arrowcolor=MUTED, gripcount=0)
+    style.map("Vertical.TScrollbar", background=[("active", BTN_HOVER)])
+
+    style.configure("TEntry", fieldbackground=FIELD, foreground=TEXT, bordercolor=BORDER, lightcolor=FIELD,
+                    darkcolor=FIELD, insertcolor=TEXT, padding=6)
+    style.map("TEntry", bordercolor=[("focus", RED)], lightcolor=[("focus", FIELD)])
+    style.configure("TCheckbutton", background=BG, foreground=MUTED, indicatorbackground=FIELD,
+                    indicatorforeground=WHITE, upperbordercolor=BORDER, lowerbordercolor=BORDER)
+    style.map("TCheckbutton", background=[("active", BG)], foreground=[("active", TEXT)],
+              indicatorbackground=[("selected", RED), ("active", FIELD)])
+
+
+def work_area():
+    """(left, top, right, bottom) of the screen the mouse is on, minus the taskbar."""
+    try:
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+        if user32.GetMonitorInfoW(user32.MonitorFromPoint(pt, 2), ctypes.byref(info)):  # 2 = nearest
+            r = info.rcWork
+            if r.right > r.left and r.bottom > r.top:
+                return r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+    return None
+
+
+def dark_title_bar(win):
+    """Windows 10/11: a dark title bar that matches the app. Harmless elsewhere."""
+    try:
+        win.update_idletasks()
+        hwnd = user32.GetParent(win.winfo_id())
+        dwm = ctypes.windll.dwmapi
+        on = ctypes.c_int(1)
+        if dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(on), 4):  # DWMWA_USE_IMMERSIVE_DARK_MODE
+            dwm.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(on), 4)  # same thing on older Windows 10
+        color = ctypes.c_int(int(BG[5:7] + BG[3:5] + BG[1:3], 16))  # COLORREF is 0x00BBGGRR
+        dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(color), 4)  # DWMWA_CAPTION_COLOR (Windows 11)
+        user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x27)  # redraw the frame now (NOSIZE|NOMOVE|NOZORDER|FRAMECHANGED)
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- window
 
 class App:
@@ -407,70 +706,125 @@ class App:
         self.events = queue.Queue()
         self.cancel = threading.Event()
         self.busy = False
+        self.hovered = None
         threading.Thread(target=self.worker, daemon=True).start()
 
         root.title(TITLE)
-        scale = root.winfo_fpixels("1i") / 96  # Windows display scaling (1.0 at 100%)
-        px = lambda n: int(n * scale)  # noqa: E731
-        root.geometry(f"{px(440)}x{px(380)}")
-        root.minsize(px(360), px(260))
-        line = tkfont.nametofont("TkDefaultFont").metrics("linespace")
-        ttk.Style(root).configure("Treeview", rowheight=int(line * 1.6))
+        self.scale = root.winfo_fpixels("1i") / 96  # Windows display scaling (1.0 at 100%)
+        apply_theme(root)
+        root.minsize(self.px(380), self.px(320))
 
-        menu = tk.Menu(root)
-        settings = tk.Menu(menu, tearoff=False)
-        settings.add_command(label="Riot Client location...", command=self.pick_client)
-        menu.add_cascade(label="Settings", menu=settings)
-        root.config(menu=menu)
-
-        frame = ttk.Frame(root, padding=10)
+        frame = ttk.Frame(root, padding=(self.px(18), self.px(14), self.px(18), self.px(12)))
         frame.pack(fill="both", expand=True)
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
 
-        self.tree = ttk.Treeview(frame, columns=("name", "user"), show="headings", selectmode="browse")
-        self.tree.heading("name", text="Account")
-        self.tree.heading("user", text="Username")
+        header = ttk.Frame(frame)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, self.px(12)))
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text=TITLE, style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(header, text="Double-click an account to sign in and play.", style="Muted.TLabel").grid(
+            row=1, column=0, sticky="w")
+        self.settings_btn = ttk.Button(header, text="Settings", style="Link.TButton", command=self.open_settings,
+                                       takefocus=False)
+        self.settings_btn.grid(row=0, column=1, rowspan=2, sticky="ne")
+        self.settings_menu = tk.Menu(root, tearoff=False)
+        self.settings_menu.add_command(label="Riot Client location...", command=self.pick_client)
+
+        panel = ttk.Frame(frame, style="Panel.TFrame", padding=self.px(6))
+        panel.grid(row=1, column=0, sticky="nsew")
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(0, weight=1)
+        self.tree = ttk.Treeview(panel, columns=("name", "user"), show="headings", selectmode="browse")
+        self.tree.heading("name", text="  ACCOUNT", anchor="w")
+        self.tree.heading("user", text="  USERNAME", anchor="w")
+        self.tree.column("name", anchor="w", width=self.px(200))
+        self.tree.column("user", anchor="w", width=self.px(170))
+        self.tree.tag_configure("hover", background=HOVER)
         self.tree.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        scroll = ttk.Scrollbar(panel, orient="vertical", command=self.tree.yview)
         scroll.grid(row=0, column=1, sticky="ns")
-        self.tree.configure(yscrollcommand=scroll.set)
+
+        def autohide(first, last):  # only show the scrollbar when the list doesn't fit
+            if float(first) <= 0 and float(last) >= 1:
+                scroll.grid_remove()
+            else:
+                scroll.grid()
+            scroll.set(first, last)
+
+        self.tree.configure(yscrollcommand=autohide)
+        self.empty = ttk.Label(panel, text="No accounts yet.\nClick Add to save one.", style="Empty.TLabel")
         self.tree.bind("<Double-1>", self.on_double_click)
-        self.tree.bind("<Return>", lambda e: self.sign_in())
+        self.tree.bind("<Return>", lambda e: self.choose_and_sign_in())
         self.tree.bind("<Delete>", lambda e: self.remove())
+        self.tree.bind("<Motion>", self.on_hover)
+        self.tree.bind("<Leave>", lambda e: self.set_hover(None))
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.set_hover(self.hovered))
 
         bar = ttk.Frame(frame)
-        bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        self.go = ttk.Button(bar, text="Sign in", command=self.go_or_cancel)
+        bar.grid(row=2, column=0, sticky="ew", pady=(self.px(12), 0))
+        self.go = ttk.Button(bar, text="Sign in", style="Accent.TButton", command=self.go_or_cancel, width=-9)
         self.go.pack(side="left")
         for text, command in (("Remove", self.remove), ("Edit", self.edit), ("Add", self.add)):
-            ttk.Button(bar, text=text, command=command).pack(side="right", padx=(6, 0))
+            ttk.Button(bar, text=text, command=command).pack(side="right", padx=(self.px(6), 0))
 
-        self.status = tk.StringVar(value="Double-click an account to sign in." if self.client_path() else NO_CLIENT)
-        ttk.Label(frame, textvariable=self.status, foreground="#555", wraplength=px(400)).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.status = tk.StringVar(value="Ready." if self.client_path() else NO_CLIENT)
+        ttk.Label(frame, textvariable=self.status, style="Muted.TLabel", wraplength=self.px(430)).grid(
+            row=3, column=0, sticky="w", pady=(self.px(10), 0))
 
         self.refresh()
+        self.place_centered(self.px(500), self.px(480))
+        root.deiconify()
+        dark_title_bar(root)
         self.tree.focus_set()
         root.after(100, self.poll)
+
+    def px(self, n):
+        return int(n * self.scale)
+
+    def place_centered(self, w, h):
+        area = work_area()
+        if area is None:
+            area = (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        left, top, right, bottom = area
+        x = left + max(0, (right - left - w) // 2)
+        y = top + max(0, (bottom - top - h) // 2)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
 
     # accounts
 
     def refresh(self, select=None):
         accounts = self.cfg["accounts"]
         accounts.sort(key=lambda a: (a["label"] or a["username"]).lower())
+        self.hovered = None
         self.tree.delete(*self.tree.get_children())
         for i, a in enumerate(accounts):
-            self.tree.insert("", "end", iid=f"a{i}", values=(a["label"] or a["username"], a["username"]))
+            self.tree.insert("", "end", iid=f"a{i}", values=("  " + (a["label"] or a["username"]),
+                                                              "  " + a["username"]))
         if accounts:
+            self.empty.place_forget()
             item = "a%d" % next((i for i, a in enumerate(accounts) if a is select), 0)
             self.tree.selection_set(item)
             self.tree.focus(item)
             self.tree.see(item)
+        else:
+            self.empty.place(relx=0.5, rely=0.5, anchor="center")
 
     def selected(self):
         sel = self.tree.selection()
         return self.cfg["accounts"][int(str(sel[0])[1:])] if sel else None
+
+    def set_hover(self, item):
+        if self.hovered and self.tree.exists(self.hovered):
+            self.tree.item(self.hovered, tags=())
+        self.hovered = item
+        if item and self.tree.exists(item) and item not in self.tree.selection():
+            self.tree.item(item, tags=("hover",))
+
+    def on_hover(self, event):
+        item = self.tree.identify_row(event.y) or None
+        if item != self.hovered:
+            self.set_hover(item)
 
     def add(self):
         self.account_dialog()
@@ -491,33 +845,93 @@ class App:
             save_config(self.cfg)
             self.refresh()
 
-    def account_dialog(self, acct=None):
+    # dialogs
+
+    def new_dialog(self, title):
         d = tk.Toplevel(self.root)
-        d.title("Edit account" if acct else "Add account")
+        d.withdraw()
+        d.title(title)
+        d.configure(background=BG)
         d.transient(self.root)
         d.resizable(False, False)
-        d.geometry(f"+{self.root.winfo_rootx() + 40}+{self.root.winfo_rooty() + 40}")
-        f = ttk.Frame(d, padding=12)
-        f.pack()
+        body = ttk.Frame(d, padding=(self.px(20), self.px(16)))
+        body.pack(fill="both", expand=True)
+        return d, body
 
+    def show_modal(self, d):
+        d.update_idletasks()
+        w, h = d.winfo_reqwidth(), d.winfo_reqheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 3
+        d.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        d.deiconify()
+        dark_title_bar(d)
+        try:
+            d.wait_visibility()
+            d.grab_set()
+        except tk.TclError:
+            pass
+        d.wait_window()
+
+    def pick_game(self, acct):
+        """Ask which game to play. Returns a product id, "" for Riot Client only,
+        or None if the dialog was closed."""
+        label = acct["label"] or acct["username"]
+        d, body = self.new_dialog(f"Sign in as {label}")
+        choice = {}
+
+        def pick(game):
+            choice["game"] = game
+            d.destroy()
+
+        ttk.Label(body, text=label, style="DialogTitle.TLabel").pack(anchor="w")
+        ttk.Label(body, text="What are you playing?", style="Muted.TLabel").pack(anchor="w", pady=(0, self.px(12)))
+        row = ttk.Frame(body)
+        row.pack(fill="x")
+        games = ((LEAGUE, "League of\nLegends", "League"), (TFT, "Teamfight\nTactics", "Tft"),
+                 (VALORANT, "VALORANT", "Valorant"))
+        buttons = {}
+        for col, (game, text, style) in enumerate(games):
+            row.columnconfigure(col, weight=1, uniform="games")
+            buttons[game] = ttk.Button(row, text=text, style=f"{style}.TButton", command=lambda g=game: pick(g))
+            buttons[game].grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else self.px(4), 0))
+        buttons[""] = ttk.Button(body, text="Just open Riot Client", style="Link.TButton", command=lambda: pick(""))
+        buttons[""].pack(pady=(self.px(10), 0))
+        ttk.Label(body, text="Tip: press 1, 2, 3 or 4", style="Muted.TLabel").pack(pady=(self.px(2), 0))
+
+        order = [game for game, _, _ in games] + [""]
+        for i, game in enumerate(order):
+            d.bind(str(i + 1), lambda e, g=game: pick(g))
+        for i, game in enumerate(order[:3]):  # arrow keys move between the game buttons
+            buttons[game].bind("<Left>", lambda e, i=i: buttons[order[max(i - 1, 0)]].focus_set())
+            buttons[game].bind("<Right>", lambda e, i=i: buttons[order[min(i + 1, 2)]].focus_set())
+        d.bind("<Escape>", lambda e: d.destroy())
+        d.bind("<Return>", lambda e: d.focus_lastfor().invoke() if isinstance(d.focus_lastfor(), ttk.Button) else None)
+        buttons.get(acct.get("game", LEAGUE), buttons[LEAGUE]).focus_set()  # last game picked for this account
+        self.show_modal(d)
+        return choice.get("game")
+
+    def account_dialog(self, acct=None):
+        d, body = self.new_dialog("Edit account" if acct else "Add account")
         name = tk.StringVar(value=acct["label"] if acct else "")
         user = tk.StringVar(value=acct["username"] if acct else "")
         pw = tk.StringVar()
         entries = []
         for row, (text, var) in enumerate((("Name (optional)", name), ("Riot username", user), ("Password", pw))):
-            ttk.Label(f, text=text).grid(row=row, column=0, sticky="w", pady=3)
-            entry = ttk.Entry(f, textvariable=var, width=32)
-            entry.grid(row=row, column=1, sticky="ew", pady=3, padx=(10, 0))
+            ttk.Label(body, text=text, style="Muted.TLabel").grid(row=row * 2, column=0, sticky="w",
+                                                                  pady=(0 if row == 0 else self.px(8), 2))
+            entry = ttk.Entry(body, textvariable=var, width=34)
+            entry.grid(row=row * 2 + 1, column=0, sticky="ew")
             entries.append(entry)
         pw_entry = entries[2]
         pw_entry.config(show="\u2022")
         show = tk.BooleanVar()
-        ttk.Checkbutton(f, text="Show password", variable=show,
+        ttk.Checkbutton(body, text="Show password", variable=show,
                         command=lambda: pw_entry.config(show="" if show.get() else "\u2022")
-                        ).grid(row=3, column=1, sticky="w", padx=(10, 0))
+                        ).grid(row=6, column=0, sticky="w", pady=(self.px(6), 0))
         if acct:
-            ttk.Label(f, text="Leave the password blank to keep the saved one.", foreground="#555").grid(
-                row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+            ttk.Label(body, text="Leave the password blank to keep the saved one.", style="Muted.TLabel").grid(
+                row=7, column=0, sticky="w", pady=(self.px(4), 0))
 
         def save():
             label, username, secret = name.get().strip(), user.get().strip(), pw.get()
@@ -546,21 +960,20 @@ class App:
             self.refresh(select=target)
             d.destroy()
 
-        buttons = ttk.Frame(f)
-        buttons.grid(row=5, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        buttons = ttk.Frame(body)
+        buttons.grid(row=8, column=0, sticky="e", pady=(self.px(16), 0))
         ttk.Button(buttons, text="Cancel", command=d.destroy).pack(side="right")
-        ttk.Button(buttons, text="Save", command=save).pack(side="right", padx=(0, 6))
+        ttk.Button(buttons, text="Save", style="Accent.TButton", command=save).pack(side="right", padx=(0, self.px(6)))
         d.bind("<Return>", lambda e: save())
         d.bind("<Escape>", lambda e: d.destroy())
         (entries[2] if acct else entries[0]).focus_set()
-        try:
-            d.wait_visibility()
-            d.grab_set()
-        except tk.TclError:
-            pass
-        d.wait_window()
+        self.show_modal(d)
 
     # settings
+
+    def open_settings(self):
+        b = self.settings_btn
+        self.settings_menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
 
     def client_path(self):
         path = self.cfg.get("riot_client")
@@ -581,36 +994,51 @@ class App:
 
     def on_double_click(self, event):
         if self.tree.identify_region(event.x, event.y) == "cell":
-            self.sign_in()
+            self.choose_and_sign_in()
 
     def go_or_cancel(self):
         if self.busy:
             self.cancel.set()
             self.status.set("Cancelling...")
         else:
-            self.sign_in()
+            self.choose_and_sign_in()
 
-    def sign_in(self, acct=None, restart=False):
-        acct = acct or self.selected()
-        if self.busy or not acct:
-            return
+    def saved_password(self, acct):
         try:
             password = get_password(acct["username"])
         except Exception as e:
-            return messagebox.showerror(TITLE, f"Couldn't read the saved password: {e}", parent=self.root)
+            messagebox.showerror(TITLE, f"Couldn't read the saved password: {e}", parent=self.root)
+            return None
         if not password:
-            return messagebox.showerror(TITLE, "No saved password for this account. Use Edit to add it.",
-                                        parent=self.root)
+            messagebox.showerror(TITLE, "No saved password for this account. Use Edit to add it.", parent=self.root)
+        return password
+
+    def choose_and_sign_in(self, acct=None):
+        acct = acct or self.selected()
+        if self.busy or not acct or not self.saved_password(acct):
+            return
+        game = self.pick_game(acct)
+        if game is None:
+            return
+        if acct.get("game") != game:
+            acct["game"] = game
+            save_config(self.cfg)
+        self.start(acct, game)
+
+    def start(self, acct, game, restart=False):
+        password = self.saved_password(acct)
+        if self.busy or not password:
+            return
         self.busy = True
         self.cancel.clear()
         self.go.config(text="Cancel")
-        self.jobs.put((dict(acct), password, self.client_path(), restart))
+        self.jobs.put((dict(acct), password, self.client_path(), restart, game))
 
     def worker(self):
         while True:
-            acct, password, client, restart = self.jobs.get()
+            acct, password, client, restart, game = self.jobs.get()
             try:
-                result = sign_in_job(acct, password, client, restart, self.cancel, self.say)
+                result = sign_in_job(acct, password, client, restart, game, self.cancel, self.say)
             except Fail as e:
                 result = ("error", str(e))
             except Exception as e:  # keep the worker alive no matter what
@@ -636,14 +1064,15 @@ class App:
                     if data != CANCELLED:
                         messagebox.showerror(TITLE, data, parent=self.root)
                 elif kind == "ask_restart":
-                    acct, game_open = data
-                    self.status.set("Riot Client is already signed in.")
-                    question = ("Riot Client is already signed in.\n\n"
+                    acct, game, user, game_open = data
+                    who = f"signed in as {user}" if user else "already signed in"
+                    self.status.set(f"Riot Client is {who}.")
+                    question = (f"Riot Client is {who}.\n\n"
                                 f"Restart it and sign in as {acct['label'] or acct['username']}?")
                     if game_open:
-                        question += "\n\nThis also closes League / VALORANT."
+                        question += "\n\nThis also closes the Riot game that's open."
                     if messagebox.askyesno(TITLE, question, parent=self.root):
-                        self.sign_in(acct, restart=True)
+                        self.start(acct, game, restart=True)
         except queue.Empty:
             pass
         self.root.after(100, self.poll)
@@ -656,6 +1085,7 @@ def main():
     except Exception:
         pass
     root = tk.Tk()
+    root.withdraw()  # shown once it's built and centered
     if getattr(sys, "frozen", False):  # built exe: title bar + taskbar use the exe's own icon
         try:
             root.iconbitmap(default=sys.executable)
